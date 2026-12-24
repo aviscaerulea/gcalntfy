@@ -150,6 +150,8 @@ static constexpr DWORD RETRY_WAIT_MS = 60u * 1000u;
 static constexpr DWORD JOB_TERMINATE_WAIT_MS = 3000;
 static constexpr DWORD JOB_TERMINATE_POLL_MS = 50;
 
+static constexpr DWORD INSTANCE_GATE_WAIT_MS = 30000;
+
 // トレイアイコン用メッセージ ID
 static constexpr UINT WM_TRAYICON        = WM_USER + 1;
 static constexpr UINT WM_UPDATE_TOOLTIP  = WM_USER + 2;
@@ -497,6 +499,33 @@ struct SoundContext {
     Config               cfg;
     std::vector<int16_t> samples;
     WAVEFORMATEX         fmt;
+};
+
+// インスタンスの交代とダッキングをプロセス間で直列化する排他区間
+class InstanceGate {
+public:
+    // 上限時間付きの排他取得
+    explicit InstanceGate(DWORD waitMs)
+        : m_mutex(CreateMutexW(nullptr, FALSE, L"Local\\gcalntfy_instance_gate"))
+    {
+        if (!m_mutex) return;
+        DWORD r = WaitForSingleObject(m_mutex, waitMs);
+        m_held = (r == WAIT_OBJECT_0 || r == WAIT_ABANDONED);
+    }
+    // 取得済みの排他の解放
+    ~InstanceGate() {
+        if (m_held) ReleaseMutex(m_mutex);
+        if (m_mutex) CloseHandle(m_mutex);
+    }
+    InstanceGate(const InstanceGate&) = delete;
+    InstanceGate& operator=(const InstanceGate&) = delete;
+
+    // 排他の取得に成功したかの判定
+    bool held() const { return m_held; }
+
+private:
+    HANDLE m_mutex;
+    bool   m_held = false;
 };
 
 // ==================== ユーティリティ ====================
@@ -2888,16 +2917,15 @@ cleanup:
 }
 
 // 通知音を再生し、ダッキングの開始・解除を行うスレッド関数
-//
-// MTA で COM 初期化し、ダッキング開始 → playWavToWasapi 同期呼び出し → ダッキング解除の順で実行する。
-// ISimpleAudioVolume の取得・復元・解放をすべて本スレッド内に閉じ込めることで、
-// COM スレッド境界をまたいだプロキシ操作を回避する。
 static DWORD WINAPI soundThread(LPVOID param) {
     HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     auto* ctx  = static_cast<SoundContext*>(param);
     bool comOk = (hr == S_OK || hr == S_FALSE);
 
     if (comOk) {
+        std::optional<InstanceGate> gate;
+        if (!ctx->cfg.duckTargets.empty()) gate.emplace(INFINITE);
+
         auto muted = duckAudioSessions(ctx->cfg.duckTargets);
         playWavToWasapi(ctx->cfg, ctx->samples, ctx->fmt);
         if (!muted.empty()) {
@@ -5801,22 +5829,13 @@ int wmain() {
     g_logDir = exeDir + L"\\logs";
     CreateDirectoryW(g_logDir.c_str(), nullptr);
 
-    // 多重起動制御（新プロセス優先）
-    // 名前付き Job Object で旧プロセスをまとめて終了させ、旧プロセスの終了完了を待ってから
-    // 同じ Job に自プロセスを入れる（Job は作り直さない）。
-    // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE により hJob は閉じずプロセス終了まで保持する。
-    // Job に入らないまま起動すると、次回起動時に TerminateJobObject で終了できず多重常駐になる。
-    // そのため終了待ちが JOB_TERMINATE_WAIT_MS で打ち切られた場合に限り、警告を残して Job に入らず続行する。
-    // ShellExecute で起動するブラウザやエディタは JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK により
-    // 自動的に Job の外へ出す。BREAKAWAY_OK（非 SILENT）は CREATE_BREAKAWAY_FROM_JOB を明示した
-    // 子プロセスにしか効かず、ShellExecute は明示しないため、旧インスタンスの終了や
-    // トレイの「終了」で外部アプリまで道連れに強制終了されていた。
+    std::optional<InstanceGate> gate(std::in_place, INSTANCE_GATE_WAIT_MS);
+    if (!gate->held()) writeLog("warning: failed to acquire instance gate");
+
     HANDLE hJob = CreateJobObjectW(nullptr, L"Local\\gcalntfy_job");
     if (hJob && GetLastError() == ERROR_ALREADY_EXISTS) {
         writeLog("terminating previous instance");
         TerminateJobObject(hJob, 0);
-        // 旧プロセスの終了完了を待つ（Job 内の生存プロセス数が 0 になるまで JOB_TERMINATE_POLL_MS 間隔で確認）
-        // 生存数の取得に失敗した場合は終了を確認できないため、打ち切りと同じ扱いにする
         bool previousExited = false;
         for (DWORD waited = 0; waited < JOB_TERMINATE_WAIT_MS; waited += JOB_TERMINATE_POLL_MS) {
             JOBOBJECT_BASIC_ACCOUNTING_INFORMATION info = {};
@@ -5851,6 +5870,7 @@ int wmain() {
     else {
         writeLog("warning: failed to create job object");
     }
+    gate.reset();
 
     // 後始末を正常終了と例外時で共有するため、スレッド・NIC 監視ハンドル・後始末ラムダを try の外で宣言する
     std::thread notifyThread;
