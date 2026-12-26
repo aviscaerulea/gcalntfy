@@ -6,9 +6,11 @@
 !/build.ps1
 !/CLAUDE.md
 !/gcalntfy.toml
+!/GLOSSARY.md
 !/LICENSE
 !/README.en.md
 !/README.md
+!/spec.md
 !/Taskfile.yml
 
 # 管理対象ディレクトリ
