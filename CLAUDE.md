@@ -12,7 +12,7 @@ task build    # ビルド（out/gcalntfy.exe）
 task release  # リリースビルド + zip 作成
 ```
 
-ビルド前に `.env` を作成する。次に GCP の OAuth クライアント情報を設定する。
+ビルド前に、ユーザーが `.env` を作成して GCP の OAuth クライアント情報を設定する（AI は `.env` を読み書きしない）。
 
 ```
 GOOGLE_CLIENT_ID=xxxxxxxxxxxx.apps.googleusercontent.com
