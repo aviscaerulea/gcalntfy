@@ -145,10 +145,8 @@ static constexpr long long MAX_HOVER_CLICK_GUARD_MS     = 5000;
 // エラー時のリトライ待機時間（ミリ秒）
 static constexpr DWORD RETRY_WAIT_MS = 60u * 1000u;
 
-// 多重起動制御で旧プロセスの終了完了を待つ上限と確認間隔（ミリ秒）
-// TerminateJobObject は終了を開始するだけで完了を待たないため、Job 内の生存プロセス数が 0 になるまで確認を繰り返す
-static constexpr DWORD JOB_TERMINATE_WAIT_MS = 3000;
-static constexpr DWORD JOB_TERMINATE_POLL_MS = 50;
+static constexpr DWORD JOB_NAME_RELEASE_WAIT_MS = 5000;
+static constexpr DWORD JOB_NAME_RELEASE_POLL_MS = 50;
 
 static constexpr DWORD INSTANCE_GATE_WAIT_MS = 30000;
 
@@ -5836,25 +5834,14 @@ int wmain() {
     if (hJob && GetLastError() == ERROR_ALREADY_EXISTS) {
         writeLog("terminating previous instance");
         TerminateJobObject(hJob, 0);
-        bool previousExited = false;
-        for (DWORD waited = 0; waited < JOB_TERMINATE_WAIT_MS; waited += JOB_TERMINATE_POLL_MS) {
-            JOBOBJECT_BASIC_ACCOUNTING_INFORMATION info = {};
-            if (!QueryInformationJobObject(hJob, JobObjectBasicAccountingInformation,
-                    &info, sizeof(info), nullptr)) {
-                writeLog("warning: QueryInformationJobObject failed: " + std::to_string(GetLastError()));
-                break;
-            }
-            if (info.ActiveProcesses == 0) {
-                previousExited = true;
-                break;
-            }
-            Sleep(JOB_TERMINATE_POLL_MS);
-        }
-        if (!previousExited) {
-            writeLog("warning: previous instance still alive");
+        bool nameInUse = true;
+        for (DWORD waited = 0; nameInUse && waited < JOB_NAME_RELEASE_WAIT_MS; waited += JOB_NAME_RELEASE_POLL_MS) {
             CloseHandle(hJob);
-            hJob = nullptr;
+            Sleep(JOB_NAME_RELEASE_POLL_MS);
+            hJob = CreateJobObjectW(nullptr, L"Local\\gcalntfy_job");
+            nameInUse = hJob && GetLastError() == ERROR_ALREADY_EXISTS;
         }
+        if (nameInUse) writeLog("warning: previous instance still alive");
     }
     if (hJob) {
         JOBOBJECT_EXTENDED_LIMIT_INFORMATION jeli = {};
@@ -5865,6 +5852,7 @@ int wmain() {
         }
         if (!AssignProcessToJobObject(hJob, GetCurrentProcess())) {
             writeLog("warning: failed to assign to job object");
+            CloseHandle(hJob);
         }
     }
     else {
