@@ -64,6 +64,7 @@
 #include <string_view>
 #include <vector>
 #include <set>
+#include <sstream>
 #include <unordered_map>
 #include <unordered_set>
 #include <optional>
@@ -2175,19 +2176,74 @@ static std::wstring getProcessName(DWORD pid) {
     return name;
 }
 
-// 対象プロセスのオーディオセッションをミュートし、復元用リストを返す
-//
-// targets が空の場合は空リストを返す（ダッキング無効）。
-// COM デバイス取得失敗時はログ出力して空リストを返す。
-// 元々ミュート済みのセッションはスキップする（復元時にアンミュートしない）。
-// 呼び出し元は COM が初期化済みであること（STA/MTA 問わず）。
-static std::vector<winrt::com_ptr<ISimpleAudioVolume>> duckAudioSessions(
-    const std::vector<std::wstring>& targets)
-{
-    std::vector<winrt::com_ptr<ISimpleAudioVolume>> muted;
+static constexpr const wchar_t* REG_MUTED_SESSIONS = L"MutedSessions";
+
+static std::wstring readRegString(const wchar_t* valueName);
+static void writeRegString(const wchar_t* valueName, const std::wstring& value);
+
+// 元に戻していないミュートの記録の読み取り
+static std::set<std::wstring> readMutedSessionIds() {
+    std::set<std::wstring> ids;
+    std::wistringstream lines(readRegString(REG_MUTED_SESSIONS));
+    for (std::wstring id; std::getline(lines, id);) ids.insert(id);
+    return ids;
+}
+
+// 元に戻していないミュートの記録の保存
+static void writeMutedSessionIds(const std::set<std::wstring>& ids) {
+    std::wstring lines;
+    for (const auto& id : ids) lines += id + L'\n';
+    writeRegString(REG_MUTED_SESSIONS, lines);
+}
+
+// アプリを起動し直しても変わらない、オーディオセッションの識別子（取得できなければ空文字列）
+static std::wstring audioSessionId(IAudioSessionControl2& session) {
+    wchar_t* raw = nullptr;
+    if (FAILED(session.GetSessionIdentifier(&raw))) return {};
+    std::wstring id = raw;
+    CoTaskMemFree(raw);
+    return id;
+}
+
+// 再生デバイスのオーディオセッションの列挙
+static std::vector<winrt::com_ptr<IAudioSessionControl2>> listAudioSessions(IMMDevice& device) {
+    std::vector<winrt::com_ptr<IAudioSessionControl2>> sessions;
+    winrt::com_ptr<IAudioSessionManager2>    mgr;
+    winrt::com_ptr<IAudioSessionEnumerator>  sessionEnum;
+    int count = 0;
+    if (FAILED(device.Activate(__uuidof(IAudioSessionManager2), CLSCTX_ALL, nullptr, mgr.put_void()))
+        || FAILED(mgr->GetSessionEnumerator(sessionEnum.put()))
+        || FAILED(sessionEnum->GetCount(&count))) {
+        writeLog("listAudioSessions: failed to enumerate sessions");
+        return sessions;
+    }
+    for (int i = 0; i < count; i++) {
+        winrt::com_ptr<IAudioSessionControl> ctrl;
+        if (FAILED(sessionEnum->GetSession(i, ctrl.put()))) continue;
+        if (auto ctrl2 = ctrl.try_as<IAudioSessionControl2>()) sessions.push_back(std::move(ctrl2));
+    }
+    return sessions;
+}
+
+// 鳴らしていたアプリが終了したセッションかの判定
+static bool isExpired(IAudioSessionControl2& session) {
+    AudioSessionState state = AudioSessionStateExpired;
+    session.GetState(&state);
+    return state == AudioSessionStateExpired;
+}
+
+// ミュートしたオーディオセッション
+struct MutedSession {
+    std::wstring                           id;
+    winrt::com_ptr<IAudioSessionControl2>  session;
+    winrt::com_ptr<ISimpleAudioVolume>     volume;
+};
+
+// 対象プロセスのオーディオセッションのミュート（元からミュートしているものは除く）
+static std::vector<MutedSession> duckAudioSessions(const std::vector<std::wstring>& targets) {
+    std::vector<MutedSession> muted;
     if (targets.empty()) return muted;
 
-    // targets を小文字化した比較セットを作成
     std::set<std::wstring> targetSet;
     for (const auto& t : targets) {
         std::wstring lower = t;
@@ -2195,7 +2251,6 @@ static std::vector<winrt::com_ptr<ISimpleAudioVolume>> duckAudioSessions(
         targetSet.insert(lower);
     }
 
-    // デフォルト再生デバイスの取得
     winrt::com_ptr<IMMDeviceEnumerator> enumerator;
     if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
             __uuidof(IMMDeviceEnumerator), enumerator.put_void()))) {
@@ -2209,65 +2264,78 @@ static std::vector<winrt::com_ptr<ISimpleAudioVolume>> duckAudioSessions(
         return muted;
     }
 
-    // セッションマネージャ取得
-    winrt::com_ptr<IAudioSessionManager2> mgr;
-    if (FAILED(device->Activate(__uuidof(IAudioSessionManager2), CLSCTX_ALL,
-            nullptr, mgr.put_void()))) {
-        writeLog("duckAudioSessions: failed to activate IAudioSessionManager2");
-        return muted;
-    }
-
-    // セッション列挙
-    winrt::com_ptr<IAudioSessionEnumerator> sessionEnum;
-    if (FAILED(mgr->GetSessionEnumerator(sessionEnum.put()))) {
-        writeLog("duckAudioSessions: failed to get session enumerator");
-        return muted;
-    }
-
-    int count = 0;
-    if (FAILED(sessionEnum->GetCount(&count))) {
-        writeLog("duckAudioSessions: failed to get session count");
-        return muted;
-    }
-
-    for (int i = 0; i < count; i++) {
-        winrt::com_ptr<IAudioSessionControl> ctrl;
-        if (FAILED(sessionEnum->GetSession(i, ctrl.put()))) continue;
-
-        auto ctrl2 = ctrl.try_as<IAudioSessionControl2>();
-        if (!ctrl2) continue;
-
+    auto recordedIds = readMutedSessionIds();
+    for (const auto& session : listAudioSessions(*device)) {
         DWORD pid = 0;
-        ctrl2->GetProcessId(&pid);
+        session->GetProcessId(&pid);
         if (pid == 0) continue;
 
         auto name = getProcessName(pid);
         if (name.empty() || targetSet.find(name) == targetSet.end()) continue;
 
-        auto vol = ctrl.try_as<ISimpleAudioVolume>();
-        if (!vol) continue;
+        auto volume = session.try_as<ISimpleAudioVolume>();
+        if (!volume) continue;
 
-        // 元々ミュート済みのセッションはスキップ
         BOOL alreadyMuted = FALSE;
-        vol->GetMute(&alreadyMuted);
+        volume->GetMute(&alreadyMuted);
         if (alreadyMuted) continue;
 
-        vol->SetMute(TRUE, nullptr);
-        muted.push_back(vol);
+        auto id = audioSessionId(*session);
+        if (id.empty()) continue;
+        recordedIds.insert(id);
+        muted.push_back({ std::move(id), session, std::move(volume) });
     }
+    if (muted.empty()) return muted;
 
-    if (!muted.empty()) {
-        writeLog("duckAudioSessions: muted " + std::to_string(muted.size()) + " session(s)");
-    }
+    writeMutedSessionIds(recordedIds);
+    for (const auto& session : muted) session.volume->SetMute(TRUE, nullptr);
+    writeLog("duckAudioSessions: muted " + std::to_string(muted.size()) + " session(s)");
     return muted;
 }
 
-// ミュートしたセッションを復元する
-static void unduckAudioSessions(std::vector<winrt::com_ptr<ISimpleAudioVolume>>& muted) {
-    for (auto& vol : muted) {
-        vol->SetMute(FALSE, nullptr);
+// ミュートしたセッションの復元
+static void unduckAudioSessions(const std::vector<MutedSession>& muted) {
+    auto recordedIds = readMutedSessionIds();
+    for (const auto& [id, session, volume] : muted) {
+        // 終了したアプリへの解除を Windows は遅れて反映し、その前に起動し直したアプリはミュートのまま残る
+        if (SUCCEEDED(volume->SetMute(FALSE, nullptr)) && !isExpired(*session)) recordedIds.erase(id);
     }
-    muted.clear();
+    writeMutedSessionIds(recordedIds);
+}
+
+// 強制終了などで残ったミュートの復元（見つからないセッションの記録は、次の呼び出しまで残す）
+static void restoreLeftoverMutes() {
+    InstanceGate gate(0);
+    if (!gate.held()) return;
+    const auto recordedIds = readMutedSessionIds();
+    if (recordedIds.empty()) return;
+
+    winrt::com_ptr<IMMDeviceEnumerator> enumerator;
+    winrt::com_ptr<IMMDeviceCollection> devices;
+    UINT deviceCount = 0;
+    if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+            __uuidof(IMMDeviceEnumerator), enumerator.put_void()))
+        || FAILED(enumerator->EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE, devices.put()))
+        || FAILED(devices->GetCount(&deviceCount))) {
+        writeLog("restoreLeftoverMutes: failed to enumerate devices");
+        return;
+    }
+
+    auto remainingIds = recordedIds;
+    for (UINT i = 0; i < deviceCount; i++) {
+        winrt::com_ptr<IMMDevice> device;
+        if (FAILED(devices->Item(i, device.put()))) continue;
+        for (const auto& session : listAudioSessions(*device)) {
+            const auto id = audioSessionId(*session);
+            if (!recordedIds.contains(id) || isExpired(*session)) continue;
+            auto volume = session.try_as<ISimpleAudioVolume>();
+            if (volume && SUCCEEDED(volume->SetMute(FALSE, nullptr))) remainingIds.erase(id);
+        }
+    }
+    if (remainingIds.size() == recordedIds.size()) return;
+    writeMutedSessionIds(remainingIds);
+    writeLog("restoreLeftoverMutes: restored " + std::to_string(recordedIds.size() - remainingIds.size())
+        + " session(s)");
 }
 
 // ==================== レジストリ設定 ====================
@@ -2969,7 +3037,7 @@ static DWORD WINAPI soundThread(LPVOID param) {
         std::optional<InstanceGate> gate;
         if (!ctx->cfg.duckTargets.empty()) gate.emplace(INFINITE);
 
-        std::vector<winrt::com_ptr<ISimpleAudioVolume>> muted;
+        std::vector<MutedSession> muted;
         if (!g_shutdownRequested) muted = duckAudioSessions(ctx->cfg.duckTargets);
         playWavToWasapi(ctx->cfg, ctx->samples, ctx->fmt);
         if (!muted.empty()) {
@@ -5738,6 +5806,8 @@ static void pollThreadFunc(std::wstring exeDir, Config cfg) {
 
     while (!g_shutdownRequested) {
         try {
+            restoreLeftoverMutes();
+
             // 対話的認証フロー実行中はトークン操作を一切行わない。
             // これにより g_accessToken / g_tokenExpiry の data race と
             // notifyAuthRequired の TOCTOU を回避する。

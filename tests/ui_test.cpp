@@ -668,6 +668,80 @@ static void scenarioNotify() {
     exitFromMenu();
 }
 
+// ほかのアプリのオーディオセッションに対するミュートの操作の取り出し
+static std::string takeMuteLog() { return takeLines(fake::g_muteLog); }
+
+// 偽のオーディオセッションの置き換え
+static void setAudioSessions(std::vector<fake::AudioSession> sessions) {
+    std::lock_guard<std::mutex> lk(fake::g_mutex);
+    fake::g_audioSessions = std::move(sessions);
+}
+
+// 通知音の再生が終わるまでの待機
+static void waitForSoundEnd() {
+    waitFor("sound end", [] { return g_soundThread && WaitForSingleObject(g_soundThread, 0) == WAIT_OBJECT_0; });
+}
+
+// 指定した時刻の通知音を鳴らし、ミュートした状態で再生を止める
+static void holdSoundAt(const char* time) {
+    fake::g_holdPlayback = true;
+    fake::setClock(time);
+    unlockSession();
+    takeToasts(1);
+    waitFor("mute", [] { return !readRegString(REG_MUTED_SESSIONS).empty(); });
+    settle();
+}
+
+// SND-10：通知音の再生中のミュートと復元、再生中の対象アプリの終了、再生中の強制終了
+static void scenarioMute() {
+    writeConfig("duck_targets = [\"gcalntfy_ui_test.exe\"]\n");
+    setAudioSessions({ { L"music" }, { L"silenced", true } });
+    setEvents({
+        { "first",  "朝会",     "2026-01-05T10:30:00" },
+        { "second", "定例会議", "2026-01-05T11:00:00" },
+        { "third",  "進捗確認", "2026-01-05T11:30:00" },
+    });
+    fake::setClock("2026-01-05T10:24:58");
+    startSignedIn();
+    takeToasts(1);
+    waitForSoundEnd();
+    CHECK_TEXT(takeMuteLog(), "mute music\nunmute music");
+    CHECK(readRegString(REG_MUTED_SESSIONS).empty());
+
+    holdSoundAt("2026-01-05T10:54:58");
+    setAudioSessions({ { L"music", true, AudioSessionStateExpired } });
+    fake::g_holdPlayback = false;
+    waitForSoundEnd();
+    CHECK(readRegString(REG_MUTED_SESSIONS) == L"music\n");
+    takeMuteLog();
+    setAudioSessions({ { L"music", true } });
+    fake::setClock("2026-01-05T11:05:00");
+    unlockSession();
+    waitFor("restore", [] { return readRegString(REG_MUTED_SESSIONS).empty(); });
+    CHECK_TEXT(takeMuteLog(), "unmute music");
+
+    holdSoundAt("2026-01-05T11:24:58");
+    CHECK_TEXT(takeMuteLog(), "mute music");
+    TerminateProcess(GetCurrentProcess(), reportResult("mute"));
+}
+
+// SND-10：強制終了で残ったミュートの、対象のアプリが見つかったときの復元
+static void scenarioMuteRestore() {
+    setAudioSessions({ { L"music", true, AudioSessionStateExpired }, { L"silenced", true } });
+    fake::setClock("2026-01-05T11:35:00");
+    startSignedIn();
+    CHECK_TEXT(takeMuteLog(), "");
+    CHECK(readRegString(REG_MUTED_SESSIONS) == L"music\n");
+
+    setAudioSessions({ { L"music", true }, { L"silenced", true } });
+    fake::advanceClock(120);
+    unlockSession();
+    waitForRefresh(2);
+    CHECK_TEXT(takeMuteLog(), "unmute music");
+    CHECK(readRegString(REG_MUTED_SESSIONS).empty());
+    exitFromMenu();
+}
+
 // 予定の追加、変更、キャンセルの通知と、「今すぐ更新」の成功と失敗
 static void scenarioChange() {
     writeConfig("ext_calendar_ids = [\"team@example.com\"]\n");
@@ -965,6 +1039,7 @@ static constexpr Scenario SCENARIOS[] = {
     { "overflow", scenarioOverflow },
     { "hover",    scenarioHover },
     { "notify",   scenarioNotify },
+    { "mute",     scenarioMute, "mute-restore" },
     { "change",   scenarioChange },
     { "menu",     scenarioMenu },
     { "update",   scenarioUpdate, "update-again" },
@@ -975,6 +1050,7 @@ static constexpr Scenario SCENARIOS[] = {
 };
 
 static constexpr Scenario CONTINUATIONS[] = {
+    { "mute-restore",    scenarioMuteRestore },
     { "update-again",    scenarioUpdateAgain },
     { "restart-offline", scenarioRestartOffline },
     { "replace-old",     scenarioReplaceOld },

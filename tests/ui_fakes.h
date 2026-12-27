@@ -14,6 +14,9 @@
 
 #include <ebur128.h>
 
+#include <winsock2.h>
+#include <unknwn.h>
+#undef GetObject
 #include <winrt/base.h>
 #include <winrt/Windows.Foundation.h>
 #include <winrt/Windows.Foundation.Collections.h>
@@ -21,10 +24,8 @@
 #include <winrt/Windows.Data.Xml.Dom.h>
 #include <winrt/Windows.UI.Notifications.h>
 
-#include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
-#undef GetObject
 #include <winhttp.h>
 #include <shlwapi.h>
 #include <shellapi.h>
@@ -76,6 +77,7 @@ inline std::wstring g_tooltip;
 inline HICON      g_trayIcon = nullptr;
 inline int        g_trayAdds = 0;
 inline std::atomic<int> g_soundCount{0};
+inline std::atomic<bool> g_holdPlayback{false};
 
 inline std::wstring g_appDir;
 inline std::wstring g_runId;
@@ -387,7 +389,121 @@ inline BOOL WINAPI CursorPos(LPPOINT out) {
 // マウスの離脱の監視の無視
 inline BOOL WINAPI TrackMouseEvent_(LPTRACKMOUSEEVENT) { return TRUE; }
 
-// ==================== 外部のアプリ、オーディオ、ネットワーク ====================
+// ==================== オーディオ ====================
+
+// 偽の再生デバイスにある、ほかのアプリのオーディオセッション（g_mutex で保護）
+struct AudioSession {
+    std::wstring      id;
+    bool              muted = false;
+    AudioSessionState state = AudioSessionStateActive;
+};
+inline std::vector<AudioSession> g_audioSessions;
+inline std::vector<std::string>  g_muteLog;
+
+// テスト自身のプロセスが鳴らしていると見せかけるオーディオセッション
+struct FakeAudioSession : winrt::implements<FakeAudioSession, IAudioSessionControl2, ISimpleAudioVolume> {
+    // g_audioSessions の要素への結び付け
+    explicit FakeAudioSession(size_t index) : m_index(index) {}
+
+    HRESULT __stdcall GetState(AudioSessionState* out) noexcept override {
+        std::lock_guard<std::mutex> lk(g_mutex);
+        *out = g_audioSessions[m_index].state;
+        return S_OK;
+    }
+    HRESULT __stdcall GetSessionIdentifier(LPWSTR* out) noexcept override {
+        std::lock_guard<std::mutex> lk(g_mutex);
+        return SHStrDupW(g_audioSessions[m_index].id.c_str(), out);
+    }
+    HRESULT __stdcall GetProcessId(DWORD* out) noexcept override {
+        *out = GetCurrentProcessId();
+        return S_OK;
+    }
+    HRESULT __stdcall SetMute(BOOL mute, LPCGUID) noexcept override {
+        std::lock_guard<std::mutex> lk(g_mutex);
+        g_audioSessions[m_index].muted = mute;
+        g_muteLog.push_back((mute ? "mute " : "unmute ") + utf8(g_audioSessions[m_index].id));
+        return S_OK;
+    }
+    HRESULT __stdcall GetMute(BOOL* out) noexcept override {
+        std::lock_guard<std::mutex> lk(g_mutex);
+        *out = g_audioSessions[m_index].muted;
+        return S_OK;
+    }
+
+    HRESULT __stdcall GetDisplayName(LPWSTR*) noexcept override { return E_NOTIMPL; }
+    HRESULT __stdcall SetDisplayName(LPCWSTR, LPCGUID) noexcept override { return E_NOTIMPL; }
+    HRESULT __stdcall GetIconPath(LPWSTR*) noexcept override { return E_NOTIMPL; }
+    HRESULT __stdcall SetIconPath(LPCWSTR, LPCGUID) noexcept override { return E_NOTIMPL; }
+    HRESULT __stdcall GetGroupingParam(GUID*) noexcept override { return E_NOTIMPL; }
+    HRESULT __stdcall SetGroupingParam(LPCGUID, LPCGUID) noexcept override { return E_NOTIMPL; }
+    HRESULT __stdcall RegisterAudioSessionNotification(IAudioSessionEvents*) noexcept override { return E_NOTIMPL; }
+    HRESULT __stdcall UnregisterAudioSessionNotification(IAudioSessionEvents*) noexcept override { return E_NOTIMPL; }
+    HRESULT __stdcall GetSessionInstanceIdentifier(LPWSTR*) noexcept override { return E_NOTIMPL; }
+    HRESULT __stdcall IsSystemSoundsSession() noexcept override { return S_FALSE; }
+    HRESULT __stdcall SetDuckingPreference(BOOL) noexcept override { return E_NOTIMPL; }
+    HRESULT __stdcall SetMasterVolume(float, LPCGUID) noexcept override { return E_NOTIMPL; }
+    HRESULT __stdcall GetMasterVolume(float*) noexcept override { return E_NOTIMPL; }
+
+private:
+    size_t m_index;
+};
+
+// FakeAudio の作成
+inline HRESULT makeAudio(REFIID iid, void** out);
+
+// 再生デバイスの列挙、再生デバイス 1 台、そのオーディオセッションの列挙を 1 つで兼ねる偽物
+struct FakeAudio : winrt::implements<FakeAudio, IMMDeviceEnumerator, IMMDeviceCollection, IMMDevice,
+    IAudioSessionManager2, IAudioSessionEnumerator>
+{
+    HRESULT __stdcall EnumAudioEndpoints(EDataFlow flow, DWORD, IMMDeviceCollection** out) noexcept override {
+        if (flow != eRender) return E_NOTFOUND;
+        return makeAudio(__uuidof(IMMDeviceCollection), reinterpret_cast<void**>(out));
+    }
+    HRESULT __stdcall GetDefaultAudioEndpoint(EDataFlow flow, ERole, IMMDevice** out) noexcept override {
+        return flow == eRender ? Item(0, out) : E_NOTFOUND;
+    }
+    HRESULT __stdcall GetCount(UINT* out) noexcept override {
+        *out = 1;
+        return S_OK;
+    }
+    HRESULT __stdcall Item(UINT, IMMDevice** out) noexcept override {
+        return makeAudio(__uuidof(IMMDevice), reinterpret_cast<void**>(out));
+    }
+    HRESULT __stdcall Activate(REFIID iid, DWORD, PROPVARIANT*, void** out) noexcept override {
+        if (iid == __uuidof(IAudioSessionManager2)) return makeAudio(iid, out);
+        while (g_holdPlayback) Sleep(10);
+        return E_NOTIMPL;
+    }
+    HRESULT __stdcall GetSessionEnumerator(IAudioSessionEnumerator** out) noexcept override {
+        return makeAudio(__uuidof(IAudioSessionEnumerator), reinterpret_cast<void**>(out));
+    }
+    HRESULT __stdcall GetCount(int* out) noexcept override {
+        std::lock_guard<std::mutex> lk(g_mutex);
+        *out = static_cast<int>(g_audioSessions.size());
+        return S_OK;
+    }
+    HRESULT __stdcall GetSession(int index, IAudioSessionControl** out) noexcept override {
+        *out = winrt::make_self<FakeAudioSession>(static_cast<size_t>(index)).as<IAudioSessionControl2>().detach();
+        return S_OK;
+    }
+
+    HRESULT __stdcall GetDevice(LPCWSTR, IMMDevice**) noexcept override { return E_NOTIMPL; }
+    HRESULT __stdcall RegisterEndpointNotificationCallback(IMMNotificationClient*) noexcept override { return E_NOTIMPL; }
+    HRESULT __stdcall UnregisterEndpointNotificationCallback(IMMNotificationClient*) noexcept override { return E_NOTIMPL; }
+    HRESULT __stdcall OpenPropertyStore(DWORD, IPropertyStore**) noexcept override { return E_NOTIMPL; }
+    HRESULT __stdcall GetId(LPWSTR*) noexcept override { return E_NOTIMPL; }
+    HRESULT __stdcall GetState(DWORD*) noexcept override { return E_NOTIMPL; }
+    HRESULT __stdcall GetAudioSessionControl(LPCGUID, DWORD, IAudioSessionControl**) noexcept override { return E_NOTIMPL; }
+    HRESULT __stdcall GetSimpleAudioVolume(LPCGUID, DWORD, ISimpleAudioVolume**) noexcept override { return E_NOTIMPL; }
+    HRESULT __stdcall RegisterSessionNotification(IAudioSessionNotification*) noexcept override { return E_NOTIMPL; }
+    HRESULT __stdcall UnregisterSessionNotification(IAudioSessionNotification*) noexcept override { return E_NOTIMPL; }
+    HRESULT __stdcall RegisterDuckNotification(LPCWSTR, IAudioVolumeDuckNotification*) noexcept override { return E_NOTIMPL; }
+    HRESULT __stdcall UnregisterDuckNotification(IAudioVolumeDuckNotification*) noexcept override { return E_NOTIMPL; }
+};
+
+inline HRESULT makeAudio(REFIID iid, void** out) { return winrt::make_self<FakeAudio>()->QueryInterface(iid, out); }
+
+// ==================== 外部のアプリ、ネットワーク ====================
 
 // 開く代わりに URL かファイルを記録する
 inline HINSTANCE WINAPI ShellExecuteWide(HWND, LPCWSTR, LPCWSTR target, LPCWSTR, LPCWSTR, INT) {
@@ -403,9 +519,9 @@ inline HINSTANCE WINAPI ShellExecuteAnsi(HWND, LPCSTR, LPCSTR target, LPCSTR, LP
     return reinterpret_cast<HINSTANCE>(33);
 }
 
-// 音声デバイスだけを使えなくし、ほかの COM オブジェクトは本物を作る
+// 音声デバイスだけを偽物にし、ほかの COM オブジェクトは本物を作る
 inline HRESULT WINAPI CreateInstance(REFCLSID clsid, LPUNKNOWN outer, DWORD context, REFIID iid, LPVOID* out) {
-    if (clsid == __uuidof(MMDeviceEnumerator)) return E_FAIL;
+    if (clsid == __uuidof(MMDeviceEnumerator)) return makeAudio(iid, out);
     return CoCreateInstance(clsid, outer, context, iid, out);
 }
 
