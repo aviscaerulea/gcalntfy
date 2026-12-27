@@ -2322,6 +2322,8 @@ static std::wstring readRegString(const wchar_t* valueName) {
     if (RegGetValueW(HKEY_CURRENT_USER, REG_KEY_PATH, valueName,
             RRF_RT_REG_SZ, &type, value.data(), &size) != ERROR_SUCCESS)
         return {};
+    // RegGetValueW は大きさの問い合わせに実際より大きい値を返すことがあるため、読み出し後の大きさに縮める
+    value.resize(size / sizeof(wchar_t));
     // RegGetValueW は null 終端を含むサイズを返すため、末尾の null を除去
     if (!value.empty() && value.back() == L'\0') value.pop_back();
     return value;
