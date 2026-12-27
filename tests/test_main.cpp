@@ -157,6 +157,19 @@ static void testManualMutesPersistence() {
     g_manualMutes.clear();
 }
 
+// 前日までの手動の通知抑制の破棄の検査
+static void testDiscardPastManualMutes() {
+    g_manualMutes = {
+        { "past-suppressed", { "2026-01-04", true } },
+        { "past-released",   { "2026-01-04", false } },
+        { "today",           { "2026-01-05", true } },
+    };
+    discardPastManualMutes("2026-01-05");
+    CHECK(g_manualMutes.size() == 1);
+    CHECK(g_manualMutes.count("today") == 1);
+    g_manualMutes.clear();
+}
+
 // トークン更新の失敗の分類の検査
 static void testIsTransientTokenError() {
     for (DWORD status : { 0, 407, 408, 429, 500, 503, 599 })
@@ -173,6 +186,7 @@ int main() {
     testIsMuted();
     testLoadSuppressTitles();
     testManualMutesPersistence();
+    testDiscardPastManualMutes();
     testIsTransientTokenError();
     printf("checks: %d, failed: %d\n", g_checks, g_fails);
     return g_fails ? 1 : 0;

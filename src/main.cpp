@@ -1921,6 +1921,11 @@ static void loadMutedEvents(const std::wstring& dir) {
     }
 }
 
+// 前日までの手動の通知抑制の破棄（g_mtx の保持中に呼ぶ）
+static void discardPastManualMutes(const std::string& today) {
+    std::erase_if(g_manualMutes, [&](const auto& entry) { return entry.second.date < today; });
+}
+
 // ==================== 設定読み込み ====================
 
 // TOML ファイルをパースして table を返す（ファイル不在・パースエラーは nullopt）
@@ -5724,7 +5729,7 @@ static void pollThreadFunc(std::wstring exeDir, Config cfg) {
             GetSystemTime(&utcNow);
             auto jstNow = utcToJst(utcNow);
 
-            // 日付変更：変更検知ベースラインを未確立へ戻す
+            // 日付変更：変更検知ベースラインを未確立へ戻し、前日までの手動の通知抑制を捨てる
             // 年月日をまとめた値で比べる。日番号だけで比べると、ちょうど月単位のスリープ明けで日付変更を見逃すため
             // notifiedSet は通知スレッドが自然失効で管理する
             // 取得の前倒しは不要（ここへ到達した周回は必ず取得を試行するため）
@@ -5732,6 +5737,12 @@ static void pollThreadFunc(std::wstring exeDir, Config cfg) {
             if (jstDate != lastJstDate) {
                 lastJstDate         = jstDate;
                 baselineEstablished = false;
+                {
+                    std::lock_guard<std::mutex> lk(g_mtx);
+                    discardPastManualMutes(systemTimeToIso(jstNow).substr(0, 10));
+                    g_eventsUpdated = true;
+                }
+                g_cv.notify_one();
             }
 
             int pollsPerHour = cfg.schedule[jstNow.wHour];
