@@ -1304,9 +1304,18 @@ static bool exchangeCodeForTokens(const std::string& authCode,
 // リフレッシュ結果
 //
 // Ok:           アクセストークン取得成功（有効期限内 or refresh 成功）
-// NetworkError: ネットワーク不通・タイムアウト・5xx 等の一時エラー（認証 Toast を出さない）
-// AuthRequired: refresh_token なし or 4xx（invalid_grant 等）。フル OAuth が必要
+// NetworkError: ネットワーク不通・タイムアウト・407・408・429・5xx の一時エラー（認証 Toast を出さない）
+// AuthRequired: refresh_token なし or 一時エラー以外の 4xx（invalid_grant 等）。フル OAuth が必要
 enum class RefreshResult { Ok, NetworkError, AuthRequired };
+
+// トークン更新の失敗が一時エラーかの判定（0 は HTTP の応答なし）
+static bool isTransientTokenError(DWORD httpStatus) {
+    return httpStatus == 0
+        || httpStatus == HTTP_STATUS_PROXY_AUTH_REQ
+        || httpStatus == HTTP_STATUS_REQUEST_TIMEOUT
+        || httpStatus == 429
+        || (httpStatus >= 500 && httpStatus < 600);
+}
 
 // リフレッシュトークンでアクセストークンを更新する
 //
@@ -1324,14 +1333,12 @@ static RefreshResult refreshAccessToken(const std::wstring& refreshToken) {
     std::wstring url = std::wstring(L"https://") + OAUTH_TOKEN_HOST + OAUTH_TOKEN_PATH;
     auto resp = httpPostForm(url, body, &httpStatus);
 
-    // status==0（接続失敗・タイムアウト・DNS 解決失敗）または 5xx は一時エラー扱い
-    if (httpStatus == 0 || (httpStatus >= 500 && httpStatus < 600)) {
+    if (isTransientTokenError(httpStatus)) {
         writeLog("refresh token network error: status " + std::to_string(httpStatus));
         return RefreshResult::NetworkError;
     }
 
     if (httpStatus != 200) {
-        // 4xx（invalid_grant など）はフル認証が必要
         writeLog("refresh token rejected: status " + std::to_string(httpStatus));
         return RefreshResult::AuthRequired;
     }

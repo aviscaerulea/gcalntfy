@@ -157,6 +157,14 @@ static void testManualMutesPersistence() {
     g_manualMutes.clear();
 }
 
+// トークン更新の失敗の分類の検査
+static void testIsTransientTokenError() {
+    for (DWORD status : { 0, 407, 408, 429, 500, 503, 599 })
+        CHECK(isTransientTokenError(status));
+    for (DWORD status : { 200, 400, 401, 403, 404 })
+        CHECK(!isTransientTokenError(status));
+}
+
 // 全検査の実行
 int main() {
     winrt::init_apartment();
@@ -165,6 +173,7 @@ int main() {
     testIsMuted();
     testLoadSuppressTitles();
     testManualMutesPersistence();
+    testIsTransientTokenError();
     printf("checks: %d, failed: %d\n", g_checks, g_fails);
     return g_fails ? 1 : 0;
 }
