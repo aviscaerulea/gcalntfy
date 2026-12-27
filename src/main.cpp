@@ -2,7 +2,7 @@
 /**
  * gcalntfy - Google カレンダーの予定を Windows Toast 通知で知らせる常駐デーモン
  *
- * exe 同フォルダの gcalntfy.toml（または .local.toml）から設定を読み込み、
+ * exe 同フォルダの gcalntfy.toml と gcalntfy.local.toml から設定を読み込み（同じ項目は後者を優先）、
  * schedule に従って自律的にポーリングし、次の予定を notify_minutes 分前（デフォルト 5 分）に Toast 通知で知らせる。
  * 開始の imminent_seconds 秒前（デフォルト 60 秒）にも Toast 通知を出す（0 指定で無効）。
  * 発火の有無はトレイメニュー「直前通知を行う」で切り替える（デフォルト OFF）。子項目「リモート会議のみ」
@@ -371,7 +371,7 @@ static HINTERNET g_httpSession = nullptr;
 static UINT WM_TASKBAR_CREATED = 0;
 
 // OAuth アクセストークンと有効期限（FILETIME 単位、100 ナノ秒）
-// pollThread と切り離し認証スレッド（startInteractiveAuth）から並行アクセスされるため
+// pollThread と対話認証スレッド（startInteractiveAuth）から並行アクセスされるため
 // g_tokenMtx で保護する。読み書きは必ずロックを取得して行うこと。
 static std::mutex     g_tokenMtx;
 static std::wstring   g_accessToken;
@@ -883,7 +883,7 @@ static std::string httpRequest(const wchar_t* method, const std::wstring& url,
     return respBody;
 }
 
-// Calendar API 用 GET（Bearer トークン付き）
+// HTTPS GET（accessToken が空でなければ Bearer トークン付き）
 static std::string httpGet(const std::wstring& url, const std::wstring& accessToken,
     DWORD* outStatusCode = nullptr)
 {
@@ -2087,7 +2087,7 @@ static Config loadConfig(const std::wstring& exeDir) {
     cfg.hoverClickGuardMs = readConfigTopInt("hover_click_guard_ms",
         DEFAULT_HOVER_CLICK_GUARD_MS, MIN_HOVER_CLICK_GUARD_MS, MAX_HOVER_CLICK_GUARD_MS);
 
-    // [guard] / [loudness] セクション読み込みヘルパー
+    // [guard] / [loudness] / [update] セクション読み込みヘルパー
     auto readConfigBool = [&](const char* section, const char* key, bool def) -> bool {
         if (local && (*local)[section][key].is_boolean()) return **(*local)[section][key].as_boolean();
         if (base && (*base)[section][key].is_boolean())   return **(*base)[section][key].as_boolean();

@@ -50,7 +50,7 @@ private:
     std::filesystem::path m_path;
 };
 
-// id とタイトルだけを持つ予定の作成
+// 指定した id とタイトルを持つ予定の作成（開始日時は固定）
 static CalendarEvent makeEvent(const std::string& id, const std::string& title) {
     CalendarEvent e;
     e.id       = id;
