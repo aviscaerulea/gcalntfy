@@ -3139,7 +3139,7 @@ static void showToast(const std::wstring& line1, const std::wstring& title,
     dispatchToastXml(std::move(xml), permalink);
 }
 
-// 3 行 Toast 通知を表示する（変更・キャンセル通知用）
+// 3 行 Toast 通知を表示する
 //
 // line1 を title スタイル（太字大）で表示し、OS 標準通知音を鳴らす。
 static void showToast3(const std::wstring& line1, const std::wstring& line2,
