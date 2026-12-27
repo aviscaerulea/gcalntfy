@@ -21,7 +21,7 @@ A sister tool, [redntfy](https://github.com/aviscaerulea/redntfy), notifies you 
   - Past events: display can be toggled on or off
   - Imminent notification: notifying again just before an event starts can be toggled on or off (can also be limited to remote meetings)
   - Remote meetings: events with a Meet, Teams, or Zoom URL are shown with 👥 at the start of the title (also in notifications)
-  - Next event: shown in bold (turns red when within the configured time)
+  - Next event: shown in bold (turns red when less than the configured time remains)
   - Browser display: clicking an event or the footer opens it in the browser
   - Notification suppression (stopping notifications): stops notifications before the start of events you right-click and events whose title contains a phrase you configured, and shows them with a strikethrough
   - Hover display: hovering the cursor over the tray icon opens the event list automatically
@@ -41,10 +41,10 @@ Right-clicking the tray icon opens the tray menu, which provides various setting
 | Timing | Windows notification | Sound notification | Condition |
 |---|:---:|:---:|---|
 | Before an event starts (default 5 minutes) | Yes | Yes | Notified for every event except all-day events and events whose notifications have been stopped |
-| Just before an event starts (default 60 seconds ahead) | Yes | Yes | Only when "Imminent notification" is ON in the tray menu (OFF by default; the lead time can be adjusted to 0-60 seconds and the sound can be turned off in the configuration). While the sub-item "Remote meetings only" is ON (default), limited to events with a Meet, Teams, or Zoom URL |
+| Just before an event starts (default 60 seconds ahead) | Yes | Yes | Only when "Imminent notification" (直前通知を行う) is ON in the tray menu (OFF by default; the lead time can be adjusted to 0-60 seconds and the sound can be turned off in the configuration). While the sub-item "Remote meetings only" (リモート会議のみ) is ON (default), limited to events with a Meet, Teams, or Zoom URL |
 | At the notification time set in Google Calendar | Yes | Yes | Only when the individual event has a popup notification set (calendar-wide default notifications are not covered) |
 | When a change, cancellation, or addition is found | Yes | No | When an event's start time differs from the previous check, or an event was added or removed. Limited to events whose start time, before or after the change, falls on today (changes affecting only events more than one hour past their start time are not notified) |
-| After running "Refresh now" | Yes | No | Only when run from the tray menu (shows the number of events remaining today on success, or the reason on failure) |
+| After running "Refresh now" (今すぐ更新) | Yes | No | Only when run from the tray menu (shows the number of events remaining today on success, or the reason on failure) |
 
 Example notification when an event cancellation is found:
 
@@ -60,8 +60,8 @@ Example notification when "Refresh now" succeeds:
 |---|:---:|
 | A sound file (`sound.wav`) exists next to the executable | Yes |
 | No sound file exists | No |
-| "Play notification sound" is set to OFF in the tray menu | No |
-| "Disable while mic/camera in use" is ON and the mic/camera is in use | No |
+| "Play notification sound" (通知音を鳴らす) is set to OFF in the tray menu | No |
+| "Disable while mic/camera in use" (マイク/カメラ使用中は無効にする) is ON and the mic/camera is in use | No |
 | The imminent notification sound is turned off (imminent notification only) | No |
 
 ## Installation
@@ -69,7 +69,6 @@ Example notification when "Refresh now" succeeds:
 ### Requirements
 
 - Windows 10/11
-- Microsoft Visual C++ Redistributable (x64)
 - OAuth 2.0 authentication with a Google account is required on first launch
 
 ### Steps
@@ -92,6 +91,8 @@ scoop install gcalntfy
 Settings and credentials are stored in the registry under `HKCU\SOFTWARE\gcalntfy`. Delete this key after uninstalling if you no longer need them.
 
 If you uninstalled with auto start left ON, delete the `gcalntfy` value under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`.
+
+The Start menu shortcut also remains. Delete `%APPDATA%\Microsoft\Windows\Start Menu\Programs\gcalntfy.lnk` if you no longer need it.
 
 ## Usage
 
@@ -127,6 +128,6 @@ Recurring tasks never appear in the Google Calendar API's event list, so they ca
 
 - All-day events: not shown in the event list and not announced before they start
   - Notified as changes: additions for today, moves to today, moves from today to tomorrow
-  - Not notified: cancellations, moves from today to any day other than tomorrow
+  - Not notified: cancellations of today's all-day events and moves from today to any day other than tomorrow, when found at 1:00 a.m. or later
 - Events you declined: excluded at the retrieval stage
 - Cancelled events: excluded at the retrieval stage
