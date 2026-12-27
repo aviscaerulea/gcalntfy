@@ -11,9 +11,9 @@
  * 通知済みイベントは Google Calendar イベント id で記憶して重複防止する（id 未取得時は datetime+content にフォールバック）。
  *
  * 終了コード：
- *   0  - 正常終了（トレイメニューの「終了」による）
+ *   0  - 正常終了
  *   1  - 起床用イベントまたはトレイ用ウィンドウの生成失敗
- *   2  - 予期しない初期化エラー
+ *   2  - 予期しないエラー
  *
  * 依存ライブラリ：本ファイルの #pragma comment(lib, ...) 群と build.ps1 のリンク行を正とする。
  *         一覧をここへ複製すると再び乖離するため、個々のライブラリ名は列挙しない。
@@ -1309,7 +1309,8 @@ static bool exchangeCodeForTokens(const std::string& authCode,
 //
 // Ok:           アクセストークン取得成功（有効期限内 or refresh 成功）
 // NetworkError: ネットワーク不通・タイムアウト・407・408・429・5xx の一時エラー（認証 Toast を出さない）
-// AuthRequired: refresh_token なし or 一時エラー以外の 4xx（invalid_grant 等）。フル OAuth が必要
+// AuthRequired: refresh_token なし or 一時エラーでも 200 でもない応答（invalid_grant 等）or
+//               トークンを読み取れない 200 応答。フル OAuth が必要
 enum class RefreshResult { Ok, NetworkError, AuthRequired };
 
 // トークン更新の失敗が一時エラーかの判定（0 は HTTP の応答なし）
@@ -1578,10 +1579,10 @@ static ParseResult parseCalendarEvents(const std::string& json, size_t maxItems)
 
         result.nextPageToken = winrt::to_string(obj.GetNamedString(L"nextPageToken", L""));
 
-        // items キーの欠落は「取得窓に予定が 0 件」を意味する正常応答として扱う
-        // 取得クエリが fields=items(...) を指定するため、0 件のカレンダーの応答本体は {} になり
-        // items キー自体が現れない。GetNamedArray の 1 引数版はキー不在で例外を投げるため、
-        // 前置判定なしでは catch 節へ落ちて取得失敗と誤判定される
+        // items キーの欠落は「このページに予定が 0 件」を意味する正常応答として扱う
+        // 取得クエリが fields=nextPageToken,items(...) を指定するため、続きのページもない 0 件の
+        // カレンダーの応答本体は {} になり、items キー自体が現れない。GetNamedArray の 1 引数版は
+        // キー不在で例外を投げるため、前置判定なしでは catch 節へ落ちて取得失敗と誤判定される
         if (!obj.HasKey(L"items")) return result;
 
         auto arr = obj.GetNamedArray(L"items");
@@ -5584,7 +5585,7 @@ static CalendarFetchResult fetchCalendarEvents(const std::string& calId,
 //
 // ※ ID プレフィックス付与（"<calId>/<eventId>"）は fetchCalendarEvents で行う。
 // カレンダー ID をまたいだ ID 衝突防止のため、events 取得直後にカレンダー ID を
-// 付与する責務をここに集約する。後段の deliverPollResults 等は付与済み ID を前提とする。
+// 付与する責務を同関数に集約する。後段の deliverPollResults 等は付与済み ID を前提とする。
 static void fetchAllCalendarEvents(
     const std::vector<std::string>& calendarIds,
     const std::wstring& queryParams,
