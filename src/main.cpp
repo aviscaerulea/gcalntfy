@@ -3096,10 +3096,12 @@ static std::wstring buildIconTag() {
 //
 // https:// / http:// 以外のスキームは拒否して任意プロトコルハンドラの悪用を防ぐ。
 // xml は </visual> まで構築済みの文字列を渡す（</toast> は内部で付加する）。
-static void dispatchToastXml(std::wstring xml, const std::wstring& permalink) {
+static void dispatchToastXml(std::wstring xml, const std::wstring& permalink,
+                             const std::wstring& buttonLabel = L"Calendar")
+{
     if (!permalink.empty() && isHttpUrl(permalink)) {
         xml += L"<actions>"
-               L"<action activationType=\"protocol\" content=\"Calendar\""
+               L"<action activationType=\"protocol\" content=\"" + escapeXml(buttonLabel) + L"\""
                L" arguments=\"" + escapeXml(permalink) + L"\"/>"
                L"</actions>";
     }
@@ -3141,7 +3143,8 @@ static void showToast(const std::wstring& line1, const std::wstring& title,
 //
 // line1 を title スタイル（太字大）で表示し、OS 標準通知音を鳴らす。
 static void showToast3(const std::wstring& line1, const std::wstring& line2,
-                       const std::wstring& line3, const std::wstring& permalink)
+                       const std::wstring& line3, const std::wstring& permalink,
+                       const std::wstring& buttonLabel = L"Calendar")
 {
     std::wstring xml =
         L"<toast>"
@@ -3152,7 +3155,7 @@ static void showToast3(const std::wstring& line1, const std::wstring& line2,
         L"<text>" + escapeXml(line3) + L"</text>"
         L"</binding></visual>";
 
-    dispatchToastXml(std::move(xml), permalink);
+    dispatchToastXml(std::move(xml), permalink, buttonLabel);
 }
 
 // 例外を吸収する 2 行 Toast 表示
@@ -4377,8 +4380,8 @@ static void checkForUpdates() {
                 try {
                     showToast3(L"新しいバージョンがあります",
                                std::wstring(L"v") + APP_VERSION + L" → " + tagName,
-                               L"クリックしてリリースページを開いてください",
-                               GITHUB_RELEASES_URL);
+                               L"ボタンをクリックしてリリースページを開いてください",
+                               GITHUB_RELEASES_URL, L"リリースページ");
                     writeRegString(REG_NOTIFIED_VERSION, tagName);
                 }
                 catch (...) {
