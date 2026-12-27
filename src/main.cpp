@@ -250,6 +250,7 @@ static constexpr const wchar_t* OAUTH_SCOPE      = L"https://www.googleapis.com/
 
 // Google Calendar API v3
 static constexpr const wchar_t* CALENDAR_API_HOST = L"www.googleapis.com";
+static constexpr size_t MAX_ITEMS_PER_CALENDAR = 250;
 
 // PKCE code_verifier のバイト数（Base64url で 86 文字）
 static constexpr size_t PKCE_VERIFIER_BYTES = 64;
@@ -416,6 +417,8 @@ struct CalendarEvent {
 struct ParseResult {
     std::vector<CalendarEvent> events;
     std::string errorMsg;
+    std::string nextPageToken;  // 続きのページの取得に使うトークン（空なら最後のページ）
+    size_t      itemCount = 0;  // 読んだ予定の件数（除外した予定も含む）
 };
 
 // loadConfig の戻り値
@@ -1562,7 +1565,8 @@ static std::string displayTitle(const CalendarEvent& e) {
 // "items" フィールドがない応答は予定 0 件の正常応答とみなし、空の結果を errorMsg なしで返す
 // この 0 件とみなす扱いは HTTP 成功ステータスの応答であることを前提とする。
 // 呼び出し側がステータスを検査し、成功以外の応答をここへ渡さない責務を負う
-static ParseResult parseCalendarEvents(const std::string& json) {
+// maxItems は読む予定の上限で、除外する予定も数える
+static ParseResult parseCalendarEvents(const std::string& json, size_t maxItems) {
     ParseResult result;
     try {
         auto obj = winrt::Windows::Data::Json::JsonObject::Parse(winrt::to_hstring(json));
@@ -1572,6 +1576,8 @@ static ParseResult parseCalendarEvents(const std::string& json) {
             return result;
         }
 
+        result.nextPageToken = winrt::to_string(obj.GetNamedString(L"nextPageToken", L""));
+
         // items キーの欠落は「取得窓に予定が 0 件」を意味する正常応答として扱う
         // 取得クエリが fields=items(...) を指定するため、0 件のカレンダーの応答本体は {} になり
         // items キー自体が現れない。GetNamedArray の 1 引数版はキー不在で例外を投げるため、
@@ -1580,6 +1586,8 @@ static ParseResult parseCalendarEvents(const std::string& json) {
 
         auto arr = obj.GetNamedArray(L"items");
         for (auto item : arr) {
+            if (result.itemCount == maxItems) break;
+            ++result.itemCount;
             auto ev = item.GetObject();
 
             // イベントタイプフィルタ（outOfOffice / workingLocation を除外、focusTime は個別判定）
@@ -5443,30 +5451,138 @@ static std::wstring buildCalendarQueryParams(const SYSTEMTIME& utcNow) {
     // hangoutLink、location、conferenceData の entryPoints(uri) はリモート会議の判定専用
     // maxResults は 250（API のデフォルト値）とする。取得窓が当日 0 時起点になり過去予定も
     // 枠を消費するため、従来の 50 のままでは以降の予定が押し出されて通知が漏れる
-    std::wstring queryParams = L"?singleEvents=true&orderBy=startTime&maxResults=250";
-    queryParams += L"&fields=items(id,summary,start,htmlLink,eventType,status,attendees(self,responseStatus),reminders,description,hangoutLink,location,conferenceData(entryPoints(uri)))";
+    std::wstring queryParams = L"?singleEvents=true&orderBy=startTime&maxResults="
+        + std::to_wstring(MAX_ITEMS_PER_CALENDAR);
+    queryParams += L"&fields=nextPageToken,items(id,summary,start,htmlLink,eventType,status,attendees(self,responseStatus),reminders,description,hangoutLink,location,conferenceData(entryPoints(uri)))";
     queryParams += L"&timeMin=" + toWide(urlEncode(startUtc));
     queryParams += L"&timeMax=" + toWide(urlEncode(endUtc));
     return queryParams;
 }
 
+// 1 つのカレンダーの取得結果（AuthFailed は認証起因の失敗、Failed は中断を含むそれ以外の失敗）
+enum class CalendarFetchResult { Ok, Failed, AuthFailed };
+
+// 予定の一覧 1 ページ分の応答の取得（401 はトークンを更新して 1 回だけ再試行する）
+static CalendarFetchResult requestCalendarPage(const std::string& calId, const std::wstring& url,
+    std::string& outBody)
+{
+    DWORD httpStatus = 0;
+    std::wstring tokenSnapshot;
+    {
+        std::lock_guard<std::mutex> lk(g_tokenMtx);
+        tokenSnapshot = g_accessToken;
+    }
+    outBody = httpGet(url, tokenSnapshot, &httpStatus);
+
+    // 401: アクセストークン失効 → リフレッシュしてリトライ（非対話）
+    if (httpStatus == 401) {
+        writeLog("access token expired (401), refreshing...");
+        {
+            std::lock_guard<std::mutex> lk(g_tokenMtx);
+            g_accessToken.clear();
+            g_tokenExpiry = {};
+        }
+        auto rr = tryRefreshAccessToken();
+        // NetworkError は一時障害であり、認証起因の失敗として扱わない
+        // （RefreshResult の「NetworkError では認証 Toast を出さない」契約を守る）
+        if (rr == RefreshResult::AuthRequired) {
+            notifyAuthRequired();
+            return CalendarFetchResult::AuthFailed;
+        }
+        if (rr != RefreshResult::Ok) return CalendarFetchResult::Failed;
+        // リフレッシュ中にシャットダウン要求が入った場合はリトライせず中断する
+        if (g_shutdownRequested) return CalendarFetchResult::Failed;
+        {
+            std::lock_guard<std::mutex> lk(g_tokenMtx);
+            tokenSnapshot = g_accessToken;
+        }
+        outBody = httpGet(url, tokenSnapshot, &httpStatus);
+        // リフレッシュ済みトークンでも 401 が続く場合、このカレンダー個別の
+        // 権限問題（共有解除等）の可能性があるためスキップに留める。
+        // 全カレンダーがこの状態に陥った場合のみ、呼び出し元が認証問題として扱う
+        if (httpStatus == 401) {
+            writeLog("poll: calendar " + calId + " still 401 after refresh, skipping");
+            return CalendarFetchResult::AuthFailed;
+        }
+    }
+
+    if (outBody.empty()) {
+        writeLog("poll: calendar " + calId + " failed"
+            + (httpStatus != 0 ? " (status " + std::to_string(httpStatus) + ")" : ""));
+        return CalendarFetchResult::Failed;
+    }
+
+    // 成功以外のステータスは、本文を解釈せずこのカレンダーの取得失敗として扱う。
+    // パース側は items キーのない応答を「予定 0 件の正常応答」とみなすため、
+    // 成功ステータスであることをここで保証しないと、items も error も持たない
+    // エラー応答が 0 件の成功として通り、変更検知が全予定の消失と誤認する
+    // （偽のキャンセル通知とキャッシュの空上書きを招く）。
+    if (httpStatus != 200) {
+        writeLog("poll: calendar " + calId + " unexpected status "
+            + std::to_string(httpStatus));
+        return CalendarFetchResult::Failed;
+    }
+    return CalendarFetchResult::Ok;
+}
+
+// 1 つのカレンダーの予定の取得（全ページを読めたときだけ events に追加する）
+static CalendarFetchResult fetchCalendarEvents(const std::string& calId,
+    const std::wstring& queryParams, std::vector<CalendarEvent>& events)
+{
+    std::wstring calUrl = L"https://";
+    calUrl += CALENDAR_API_HOST;
+    calUrl += L"/calendar/v3/calendars/" + toWide(urlEncode(calId)) + L"/events";
+    calUrl += queryParams;
+
+    std::vector<CalendarEvent> calEvents;
+    std::string pageToken;
+    size_t itemCount = 0;
+    do {
+        if (g_shutdownRequested) return CalendarFetchResult::Failed;
+
+        std::wstring pageUrl = calUrl;
+        if (!pageToken.empty()) pageUrl += L"&pageToken=" + toWide(urlEncode(pageToken));
+
+        std::string body;
+        auto fetched = requestCalendarPage(calId, pageUrl, body);
+        if (fetched != CalendarFetchResult::Ok) return fetched;
+
+        auto page = parseCalendarEvents(body, MAX_ITEMS_PER_CALENDAR - itemCount);
+        if (!page.errorMsg.empty()) {
+            writeLog("poll: calendar " + calId + ": " + page.errorMsg);
+            return CalendarFetchResult::Failed;
+        }
+        calEvents.insert(calEvents.end(), page.events.begin(), page.events.end());
+        itemCount += page.itemCount;
+        pageToken = page.nextPageToken;
+    } while (!pageToken.empty() && itemCount < MAX_ITEMS_PER_CALENDAR);
+
+    // カレンダー ID をプレフィックスとして付与（カレンダー間の ID 衝突を防ぐ）
+    for (auto& ev : calEvents) {
+        if (!ev.id.empty()) ev.id = calId + "/" + ev.id;
+    }
+    events.insert(events.end(), calEvents.begin(), calEvents.end());
+    return CalendarFetchResult::Ok;
+}
+
 // 全カレンダーのイベント取得
 //
 // primary と ext_calendar_ids の各カレンダーに対して Calendar API を呼び、
-// 取得したイベントを events に追加する。401 を検出した場合は
+// 取得したイベントを events に追加する。応答が複数のページに分かれるときは、
+// MAX_ITEMS_PER_CALENDAR 件に達するまで続きも読む。401 を検出した場合は
 // アクセストークンをクリアしてリフレッシュ後に 1 回だけリトライする。
 // outAnySuccess: 1 つ以上のカレンダーの取得に成功すれば true（予定 0 件の正常応答も成功に含む）。
 // outAllSuccess: 全カレンダーの取得に成功した場合のみ true（部分失敗の検出用）。
 // outAuthFailed: 全カレンダーが認証起因の失敗（リフレッシュ拒否・401 継続）に終わった場合のみ true。
 // 一部カレンダーのみの 401 は該当カレンダーをスキップする。共有解除等の個別権限問題を
 // トークン全体の失効と混同すると、正常なカレンダーまで巻き込んで通知を止めてしまうためだ。
-// シャットダウン要求（g_shutdownRequested）は各カレンダーの取得前と 401 リトライ前に確認する。
-// 要求時は残りを処理せず戻る。このとき outAllSuccess は false、outAuthFailed は末尾の集計を
-// 通らないため常に false、outAnySuccess と events には処理済みカレンダー分が残る。
-// 通信無応答時の HTTP 待ちがカレンダーの数だけ連なると、終了操作からプロセス終了まで
+// シャットダウン要求（g_shutdownRequested）は各ページの取得前と 401 リトライ前に確認する。
+// 要求時は残りを処理せず戻る。このとき outAllSuccess は false、outAuthFailed は中断した
+// カレンダーを認証起因に数えないため常に false、outAnySuccess と events には処理済みカレンダー分が残る。
+// 通信無応答時の HTTP 待ちがページの数だけ連なると、終了操作からプロセス終了まで
 // 数分かかるためだ（進行中の httpGet 自体は打ち切れないため、短縮効果は開始前の確認分に限る）。
 //
-// ※ ID プレフィックス付与（"<calId>/<eventId>"）はこの関数内で行う。
+// ※ ID プレフィックス付与（"<calId>/<eventId>"）は fetchCalendarEvents で行う。
 // カレンダー ID をまたいだ ID 衝突防止のため、events 取得直後にカレンダー ID を
 // 付与する責務をここに集約する。後段の deliverPollResults 等は付与済み ID を前提とする。
 static void fetchAllCalendarEvents(
@@ -5493,94 +5609,18 @@ static void fetchAllCalendarEvents(
             return;
         }
 
-        std::wstring calUrl = L"https://";
-        calUrl += CALENDAR_API_HOST;
-        calUrl += L"/calendar/v3/calendars/" + toWide(urlEncode(calId)) + L"/events";
-        calUrl += queryParams;
-
-        DWORD httpStatus = 0;
-        std::wstring tokenSnapshot;
-        {
-            std::lock_guard<std::mutex> lk(g_tokenMtx);
-            tokenSnapshot = g_accessToken;
-        }
-        auto body = httpGet(calUrl, tokenSnapshot, &httpStatus);
-
-        // 401: アクセストークン失効 → リフレッシュしてリトライ（非対話）
-        if (httpStatus == 401) {
-            writeLog("access token expired (401), refreshing...");
-            {
-                std::lock_guard<std::mutex> lk(g_tokenMtx);
-                g_accessToken.clear();
-                g_tokenExpiry = {};
-            }
-            auto rr = tryRefreshAccessToken();
-            if (rr != RefreshResult::Ok) {
-                // リフレッシュ自体の失敗も、他のカレンダーで既に取得済みのデータを
-                // 巻き込んで破棄しないよう、このカレンダーのみスキップして次へ進める。
-                // 認証起因（AuthRequired）のみカウントし、全件が該当した場合のみループ後に
-                // 認証問題として扱う。NetworkError は一時障害でありカウントしない。
-                // （RefreshResult の「NetworkError では認証 Toast を出さない」契約を守る）
-                if (rr == RefreshResult::AuthRequired) {
-                    notifyAuthRequired();
-                    stillUnauthorizedCount++;
-                }
-                outAllSuccess = false;
-                continue;
-            }
-            // リフレッシュ中にシャットダウン要求が入った場合はリトライせず中断する
-            if (g_shutdownRequested) {
-                outAllSuccess = false;
-                return;
-            }
-            {
-                std::lock_guard<std::mutex> lk(g_tokenMtx);
-                tokenSnapshot = g_accessToken;
-            }
-            body = httpGet(calUrl, tokenSnapshot, &httpStatus);
-            // リフレッシュ済みトークンでも 401 が続く場合、このカレンダー個別の
-            // 権限問題（共有解除等）の可能性があるためスキップに留める。
-            // 全カレンダーがこの状態に陥った場合のみループ後に認証問題として扱う
-            if (httpStatus == 401) {
-                writeLog("poll: calendar " + calId + " still 401 after refresh, skipping");
-                outAllSuccess = false;
-                stillUnauthorizedCount++;
-                continue;
-            }
-        }
-
-        if (body.empty()) {
-            writeLog("poll: calendar " + calId + " failed"
-                + (httpStatus != 0 ? " (status " + std::to_string(httpStatus) + ")" : ""));
+        switch (fetchCalendarEvents(calId, queryParams, events)) {
+        case CalendarFetchResult::Ok:
+            outAnySuccess = true;
+            break;
+        case CalendarFetchResult::AuthFailed:
+            stillUnauthorizedCount++;
             outAllSuccess = false;
-            continue;
-        }
-
-        // 成功以外のステータスは、本文を解釈せずこのカレンダーの取得失敗として扱う。
-        // パース側は items キーのない応答を「予定 0 件の正常応答」とみなすため、
-        // 成功ステータスであることをここで保証しないと、items も error も持たない
-        // エラー応答が 0 件の成功として通り、変更検知が全予定の消失と誤認する
-        // （偽のキャンセル通知とキャッシュの空上書きを招く）。
-        if (httpStatus != 200) {
-            writeLog("poll: calendar " + calId + " unexpected status "
-                + std::to_string(httpStatus));
+            break;
+        case CalendarFetchResult::Failed:
             outAllSuccess = false;
-            continue;
+            break;
         }
-
-        auto [calEvents, errorMsg] = parseCalendarEvents(body);
-        if (!errorMsg.empty()) {
-            writeLog("poll: calendar " + calId + ": " + errorMsg);
-            outAllSuccess = false;
-            continue;
-        }
-
-        // カレンダー ID をプレフィックスとして付与（カレンダー間の ID 衝突を防ぐ）
-        for (auto& ev : calEvents) {
-            if (!ev.id.empty()) ev.id = calId + "/" + ev.id;
-        }
-        events.insert(events.end(), calEvents.begin(), calEvents.end());
-        outAnySuccess = true;
     }
 
     // 全カレンダーが認証起因の失敗に終わった場合のみ、トークン全体の

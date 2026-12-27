@@ -178,6 +178,35 @@ static void testIsTransientTokenError() {
         CHECK(!isTransientTokenError(status));
 }
 
+// 予定の一覧のページ分割の検査
+static void testParseCalendarEventsPaging() {
+    const std::string page = R"({"nextPageToken":"next","items":[
+        {"id":"a","summary":"定例会議","start":{"dateTime":"2026-01-05T10:00:00+09:00"}},
+        {"id":"b","status":"cancelled","start":{"dateTime":"2026-01-05T11:00:00+09:00"}},
+        {"id":"c","summary":"昼休み","start":{"dateTime":"2026-01-05T12:00:00+09:00"}}]})";
+
+    const auto all = parseCalendarEvents(page, 250);
+    CHECK(all.errorMsg.empty());
+    CHECK(all.nextPageToken == "next");
+    CHECK(all.itemCount == 3);
+    CHECK(all.events.size() == 2);
+
+    const auto limited = parseCalendarEvents(page, 2);
+    CHECK(limited.itemCount == 2);
+    CHECK(limited.events.size() == 1);
+
+    const auto tokenOnly = parseCalendarEvents(R"({"nextPageToken":"next"})", 250);
+    CHECK(tokenOnly.errorMsg.empty());
+    CHECK(tokenOnly.nextPageToken == "next");
+    CHECK(tokenOnly.itemCount == 0);
+
+    const auto empty = parseCalendarEvents("{}", 250);
+    CHECK(empty.errorMsg.empty());
+    CHECK(empty.nextPageToken.empty());
+
+    CHECK(!parseCalendarEvents(R"({"error":{"code":500}})", 250).errorMsg.empty());
+}
+
 // 全検査の実行
 int main() {
     winrt::init_apartment();
@@ -188,6 +217,7 @@ int main() {
     testManualMutesPersistence();
     testDiscardPastManualMutes();
     testIsTransientTokenError();
+    testParseCalendarEventsPaging();
     printf("checks: %d, failed: %d\n", g_checks, g_fails);
     return g_fails ? 1 : 0;
 }
