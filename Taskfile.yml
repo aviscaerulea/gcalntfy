@@ -47,6 +47,13 @@ tasks:
       - pwsh -NonInteractive -File build.ps1 -Version {{.VERSION}}
       - task: copy-assets
 
+  test:
+    desc: 単体テストをビルドして実行
+    cmds:
+      - mkdir -p out
+      - pwsh -NonInteractive -File build.ps1 -Version {{.VERSION}} -Test
+      - out/test/gcalntfy_test.exe
+
   rebuild:
     desc: 実行中のバイナリの停止・クリーンビルド・再起動
     cmds:

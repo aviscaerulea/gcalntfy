@@ -23,7 +23,7 @@ A sister tool, [redntfy](https://github.com/aviscaerulea/redntfy), notifies you 
   - Remote meetings: events with a Meet, Teams, or Zoom URL are shown with 👥 at the start of the title (also in notifications)
   - Next event: shown in bold (turns red when within the configured time)
   - Browser display: clicking an event or the footer opens it in the browser
-  - Notification suppression (stopping notifications): right-clicking an event stops notifications for it and shows it with a strikethrough
+  - Notification suppression (stopping notifications): stops notifications before the start of events you right-click and events whose title contains a phrase you configured, and shows them with a strikethrough
   - Hover display: hovering the cursor over the tray icon opens the event list automatically
   - Auto start: launching at Windows logon can be toggled on or off
 - Multiple calendar support: handles events from external calendars alongside your main calendar

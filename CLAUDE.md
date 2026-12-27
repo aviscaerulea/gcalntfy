@@ -8,8 +8,9 @@
 ## ビルド方法
 
 ```shell
-task build    # ビルド（out/gcalntfy.exe）
-task release  # リリースビルド + zip 作成
+task build    # ビルド（out/gcalntfy.exe）。起動中の gcalntfy を強制終了する
+task test     # 単体テストのビルドと実行（tests/）。.env は要らず、起動中の gcalntfy も止めない
+task release  # リリースビルド + zip 作成。起動中の gcalntfy を強制終了する
 ```
 
 ビルド前に、ユーザーが `.env` を作成して GCP の OAuth クライアント情報を設定する（AI は `.env` を読み書きしない）。
@@ -47,3 +48,5 @@ GOOGLE_CLIENT_SECRET=GOCSPX-xxxxxxxx
 ## 参考
 
 - README.md
+- constitution.md
+- spec.md

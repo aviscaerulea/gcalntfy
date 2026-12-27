@@ -1,7 +1,7 @@
 ﻿# vi: ts=4 sw=4 ff=unix fenc=utf-8
 # gcalntfy ビルドスクリプト
 # DevShell モジュール経由で VC++ ビルド環境を初期化し、rc/cl でビルドする。
-param([string]$Version = "0.0.0", [switch]$Release)
+param([string]$Version = "0.0.0", [switch]$Release, [switch]$Test)
 $ErrorActionPreference = 'Stop'
 Set-Location $PSScriptRoot
 # 先頭に v が付いたタグ名（git describe の生の出力や手動で渡した値）を受けても数値表記にそろえる。
@@ -62,6 +62,21 @@ else {
     "#define APP_VERSION_STR `"$Version`""
 ) | Set-Content -Path out\version.rc.h -Encoding ascii
 "#define APP_VERSION L`"$Version`"" | Set-Content -Encoding UTF8NoBOM out\version.h
+
+if ($Test) {
+    New-Item -ItemType Directory -Force out\test | Out-Null
+    @(
+        "#define OAUTH_CLIENT_ID L`"`"",
+        "#define OAUTH_CLIENT_SECRET L`"`""
+    ) | Set-Content -Path out\test\oauth.h -Encoding ascii
+    cl /nologo /utf-8 /std:c++20 /EHsc /Od /I out\test\ /I out\ /I "$vcpkgInclude" `
+        /Foout\test\ /Feout\test\gcalntfy_test.exe `
+        tests\test_main.cpp `
+        /link /SUBSYSTEM:CONSOLE /ENTRY:mainCRTStartup `
+        gdi32.lib "$vcpkgLib\ebur128.lib"
+    if ($LASTEXITCODE) { exit 1 }
+    exit 0
+}
 
 # /c65001 は .rc を UTF-8 として解釈させる指定であり、コメントと文字列リテラルの双方に必須。
 # 無指定では CP932 で MBCS 走査するため、行末バイトがリードバイト範囲に当たると次行が消え、

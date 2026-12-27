@@ -5,6 +5,7 @@
 !/.gitignore
 !/build.ps1
 !/CLAUDE.md
+!/constitution.md
 !/gcalntfy.toml
 !/GLOSSARY.md
 !/LICENSE
@@ -20,6 +21,8 @@
 !/docs/**
 !/src/
 !/src/**
+!/tests/
+!/tests/**
 
 # 管理対象内の除外（許可より後に置いて優先させる）
 *.local.*

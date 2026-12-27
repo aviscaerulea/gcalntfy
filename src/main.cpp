@@ -428,6 +428,7 @@ struct Config {
     long long                 hoverDelayMs;       // ホバー表示までの遅延（ms、0〜5000、0 で即時、デフォルト 100）
     long long                 hoverClickGuardMs;  // ホバー表示直後のクリック猶予（ms、0〜5000、0 で無効、デフォルト 300）
     std::vector<std::string>  extCalendarIds;     // 追加でポーリングするカレンダー ID（primary は常に有効）
+    std::vector<std::wstring> suppressTitles;     // 自動抑制の語句（タイトルがどれか 1 つを含む予定を抑制する）
 
     // [guard] ガードトーン設定（BLE ヘッドホン対処）
     int   guardToneMs;      // ガードトーン長（冒頭・末尾共通、ms。0 で無効、デフォルト 1500）
@@ -449,11 +450,18 @@ struct WavCache {
 };
 static WavCache g_wavCache;
 
-// メイン・ポーリングスレッド→通知スレッド：予定リスト・設定の受け渡し（g_mtx で保護）
+// 予定一覧の右クリックで利用者が決めた通知抑制の状態
+struct ManualMute {
+    std::string date;   // 操作した予定の JST 日付（YYYY-MM-DD）
+    bool        muted;  // 抑制なら true、解除なら false
+};
+
+// メイン・ポーリングスレッド→通知スレッド：予定リスト・設定・手動の通知抑制の受け渡し（g_mtx で保護）
 static std::mutex              g_mtx;
 static std::condition_variable g_cv;
 static std::vector<CalendarEvent> g_pendingEvents;
 static Config                  g_currentConfig;
+static std::unordered_map<std::string, ManualMute> g_manualMutes;
 static bool                    g_eventsUpdated = false;
 // トレイアイコンのバッジ状態
 // NIM_MODIFY の無駄な呼び出しを抑制するために直前のバッジ有無を保持する
@@ -476,9 +484,6 @@ static HANDLE g_soundThread = nullptr;
 
 // exe ディレクトリパス（wmain 起動時に確定し、WndProc スレッドからも参照する）
 static std::wstring g_exeDir;
-
-// 通知抑制リスト：eventKey → JST 日付（YYYY-MM-DD）（g_mtx で保護）
-static std::unordered_map<std::string, std::string> g_mutedEvents;
 
 // 一覧ポップアップと右クリックメニューの描画用フォント（initMenuFonts で初期化）
 static HFONT g_hMenuFont = nullptr;
@@ -1856,19 +1861,18 @@ static std::vector<CalendarEvent> loadCacheFile(const std::wstring& dir) {
 
 // ==================== 通知抑制リスト ====================
 
-// 通知抑制リストの保存
-// トグル操作のたびに呼び出し、g_mutedEvents を JSON ファイルに上書き保存する。
-// g_mtx ロック外で呼ぶこと。
+// 手動の通知抑制の保存（g_mtx の保持中に呼ばない）
 static void saveMutedEvents(const std::wstring& dir) {
     using namespace winrt::Windows::Data::Json;
     try {
         JsonArray arr;
         {
             std::lock_guard<std::mutex> lk(g_mtx);
-            for (const auto& [key, date] : g_mutedEvents) {
+            for (const auto& [key, manual] : g_manualMutes) {
                 JsonObject obj;
-                obj.Insert(L"key",  JsonValue::CreateStringValue(winrt::to_hstring(key)));
-                obj.Insert(L"date", JsonValue::CreateStringValue(winrt::to_hstring(date)));
+                obj.Insert(L"key",   JsonValue::CreateStringValue(winrt::to_hstring(key)));
+                obj.Insert(L"date",  JsonValue::CreateStringValue(winrt::to_hstring(manual.date)));
+                obj.Insert(L"muted", JsonValue::CreateBooleanValue(manual.muted));
                 arr.Append(obj);
             }
         }
@@ -1880,10 +1884,7 @@ static void saveMutedEvents(const std::wstring& dir) {
     }
 }
 
-// 通知抑制リストの読み込み
-// 起動時に呼び出し、当日以降のエントリのみ g_mutedEvents に格納する（過去分を自動プルーニング）。
-// ファイル未存在・パースエラー時は何もしない。
-// 前段の I/O エラーは共通ヘルパが writeLog に記録する。
+// 手動の通知抑制の読み込み（前日までの分は捨てる）
 static void loadMutedEvents(const std::wstring& dir) {
     using namespace winrt::Windows::Data::Json;
     auto path = dir + L"\\" + MUTED_CACHE_FILENAME;
@@ -1904,9 +1905,9 @@ static void loadMutedEvents(const std::wstring& dir) {
             auto key  = winrt::to_string(obj.GetNamedString(L"key",  L""));
             auto date = winrt::to_string(obj.GetNamedString(L"date", L""));
             if (!key.empty() && date >= today)
-                g_mutedEvents[key] = date;
+                g_manualMutes[key] = { date, obj.GetNamedBoolean(L"muted", true) };
         }
-        writeLog("muted: loaded " + std::to_string(g_mutedEvents.size()) + " entries");
+        writeLog("muted: loaded " + std::to_string(g_manualMutes.size()) + " entries");
     }
     catch (...) {
         writeLog("muted: load failed (exception)");
@@ -1946,13 +1947,26 @@ static std::optional<std::vector<int>> readSchedule(const std::optional<toml::ta
     return sched;
 }
 
+// suppress_titles 配列の読み込み（空白だけの語句は除く）
+static std::optional<std::vector<std::wstring>> readSuppressTitles(const std::optional<toml::table>& tbl) {
+    if (!tbl) return std::nullopt;
+    const auto* arr = (*tbl)["suppress_titles"].as_array();
+    if (!arr) return std::nullopt;
+    std::vector<std::wstring> titles;
+    for (const auto& el : *arr) {
+        auto title = toWide(el.value_or(std::string{}));
+        if (title.find_first_not_of(L" \t\r\n　") != std::wstring::npos) titles.push_back(std::move(title));
+    }
+    return titles;
+}
+
 // gcalntfy.toml と gcalntfy.local.toml を読み込んで Config を構築する
 //
 // local.toml のキーが優先（キー単位でオーバーライド）。
 // schedule は local があれば local 全体を使用、なければ base を使用。
-// 配列項目（schedule / duck_targets / ext_calendar_ids）は値の中身でなくキーの有無で
+// 配列項目（schedule / duck_targets / ext_calendar_ids / suppress_titles）は値の中身でなくキーの有無で
 // 採否を決めるため、local に空配列を書けば base の値を打ち消せる。
-// 打ち消した結果は項目で異なり、duck_targets と ext_calendar_ids は空のまま機能が無効になるが、
+// 打ち消した結果は項目で異なり、schedule 以外は空のまま機能が無効になるが、
 // schedule は既定値（毎時 1 回）に戻る。ポーリング回数は 0 回（停止）を表現できない。
 static Config loadConfig(const std::wstring& exeDir) {
     auto base  = loadToml(exeDir + L"\\gcalntfy.toml");
@@ -2016,6 +2030,13 @@ static Config loadConfig(const std::wstring& exeDir) {
     }
     else if (auto v = readExtCalendarIds(base)) {
         cfg.extCalendarIds = std::move(*v);
+    }
+
+    if (auto v = readSuppressTitles(local)) {
+        cfg.suppressTitles = std::move(*v);
+    }
+    else if (auto v = readSuppressTitles(base)) {
+        cfg.suppressTitles = std::move(*v);
     }
 
     // トップレベル整数キー読み込みヘルパー
@@ -3541,6 +3562,38 @@ static inline std::string eventKey(const CalendarEvent& e) {
     return e.id.empty() ? (e.datetime + "|" + e.content) : e.id;
 }
 
+// タイトルが語句のどれかを含むかの判定（大文字小文字と全角半角を区別しない）
+static bool titleContainsAny(const std::wstring& title, const std::vector<std::wstring>& phrases) {
+    constexpr DWORD FLAGS = NORM_IGNORECASE | NORM_IGNOREWIDTH;
+    return std::any_of(phrases.begin(), phrases.end(), [&](const std::wstring& phrase) {
+        const int phraseLen = static_cast<int>(phrase.size());
+        // FindNLSStringEx は、照合の重みを持たない文字だけの語句（異体字セレクターなど）をどの文字列にも一致とする
+        const bool weightless = CompareStringEx(LOCALE_NAME_INVARIANT, FLAGS,
+            phrase.c_str(), phraseLen, L"", 0, nullptr, nullptr, 0) == CSTR_EQUAL;
+        if (weightless) return title.find(phrase) != std::wstring::npos;
+        return FindNLSStringEx(LOCALE_NAME_INVARIANT, FIND_FROMSTART | FLAGS,
+            title.c_str(), static_cast<int>(title.size()),
+            phrase.c_str(), phraseLen, nullptr, nullptr, nullptr, 0) >= 0;
+    });
+}
+
+// 予定が通知抑制かの判定（手動の操作を自動抑制より優先する）
+static bool isMuted(const CalendarEvent& e, const std::unordered_map<std::string, ManualMute>& manualMutes,
+    const std::vector<std::wstring>& suppressTitles)
+{
+    auto it = manualMutes.find(eventKey(e));
+    if (it != manualMutes.end()) return it->second.muted;
+    return titleContainsAny(toWide(e.content), suppressTitles);
+}
+
+// 通知を抑制する予定のキー収集（g_mtx の保持中に呼ぶ）
+static std::unordered_set<std::string> collectMutedKeys(const std::vector<CalendarEvent>& events) {
+    std::unordered_set<std::string> keys;
+    for (const auto& e : events)
+        if (isMuted(e, g_manualMutes, g_currentConfig.suppressTitles)) keys.insert(eventKey(e));
+    return keys;
+}
+
 // 描画用フォントの初期化
 // OS のメニューフォント設定を取得し、一覧ポップアップの行描画用フォントを作成する。
 // メニュー由来の設定を使うのは、一覧をメニューと同じ見た目に揃えるためだ。
@@ -3989,12 +4042,12 @@ static HWND ensureListWindow() {
 // 離脱監視の状態（猶予・タイマー）は引き継ぐ。ホット行は現在のカーソル位置から求め直す。
 static void showListPopup(HWND trayWnd, bool refresh = false) {
     std::vector<CalendarEvent> events;
-    std::unordered_map<std::string, std::string> mutedSnapshot;
+    std::unordered_set<std::string> mutedKeys;
     int urgentMinutes;
     {
         std::lock_guard<std::mutex> lk(g_mtx);
         events        = g_pendingEvents;
-        mutedSnapshot = g_mutedEvents;
+        mutedKeys     = collectMutedKeys(events);
         urgentMinutes = g_currentConfig.urgentMinutes;
     }
 
@@ -4021,7 +4074,7 @@ static void showListPopup(HWND trayWnd, bool refresh = false) {
         if (!past) ++upcomingCount;
         auto key   = eventKey(ev);
         auto date  = jst.substr(0, 10);
-        bool muted = mutedSnapshot.count(key) != 0;
+        bool muted = mutedKeys.count(key) != 0;
         // "HH:MM タイトル" 形式（左余白は行パディングが確保するためプレフィックス不要）
         // リモート会議は displayTitle が "👥 " を件名の先頭に付ける（時刻列の揃えは崩さない。
         // GDI 描画のため絵文字は単色グリフで出る）。
@@ -4668,27 +4721,16 @@ static void handleTrayCommand(UINT id) {
     }
 }
 
-// 予定項目の通知抑制をトグルする（一覧ポップアップ上の行右クリック）
-// g_mutedEvents と item.muted をトグルし、当該行だけを再描画する。
-// （取消線の描画自体は drawScheduleRow が muted を参照して行う）
+// 予定項目の通知抑制の切り替え（一覧ポップアップ上の行右クリック）
 static void toggleScheduleItemMute(size_t itemIndex) {
     if (itemIndex >= g_scheduleItems.size()) return;
 
     auto& item = g_scheduleItems[itemIndex];
-    bool nowMuted;
+    item.muted = !item.muted;
     {
         std::lock_guard<std::mutex> lk(g_mtx);
-        auto it = g_mutedEvents.find(item.key);
-        if (it != g_mutedEvents.end()) {
-            g_mutedEvents.erase(it);
-            nowMuted = false;
-        }
-        else {
-            g_mutedEvents[item.key] = item.date;
-            nowMuted = true;
-        }
+        g_manualMutes[item.key] = { item.date, item.muted };
     }
-    item.muted = nowMuted;
     // 当該行だけを再描画する（erase は FALSE：行描画が背景ごと塗るため消去は不要で、
     // TRUE だと全面消去→再描画の白フラッシュ（チラつき）が見える）。
     if (g_listWnd) {
@@ -4709,7 +4751,7 @@ static void toggleScheduleItemMute(size_t itemIndex) {
     }
     g_cv.notify_one();
     requestForcePoll();
-    writeLog(std::string("muted: ") + (nowMuted ? "added " : "removed ") + item.key);
+    writeLog(std::string("muted: ") + (item.muted ? "added " : "removed ") + item.key);
 }
 
 // トレイウィンドウのメッセージ処理本体
@@ -5162,7 +5204,6 @@ static void notifyThreadFunc() {
 
     while (!g_shutdownRequested) {
         // 予定リスト更新を待機
-        // g_mutedEvents のキーセットをスナップショットして内側ループのロック取得を O(1) 回に削減する
         std::unordered_set<std::string> mutedKeys;
         {
             std::unique_lock<std::mutex> lk(g_mtx);
@@ -5171,8 +5212,7 @@ static void notifyThreadFunc() {
             localEvents     = notifyTargetEvents();
             localConfig     = g_currentConfig;
             g_eventsUpdated = false;
-            for (const auto& kv : g_mutedEvents)
-                mutedKeys.insert(kv.first);
+            mutedKeys       = collectMutedKeys(localEvents);
         }
         pruneNotifiedSet(notifiedSet, localEvents);
 
@@ -5272,9 +5312,7 @@ static void notifyThreadFunc() {
                     localConfig     = g_currentConfig;
                     leadMs          = localConfig.notifyLeadMs;
                     g_eventsUpdated = false;
-                    mutedKeys.clear();
-                    for (const auto& kv : g_mutedEvents)
-                        mutedKeys.insert(kv.first);
+                    mutedKeys       = collectMutedKeys(localEvents);
                     pruneNotifiedSet(notifiedSet, localEvents);
                     continue;
                 }
@@ -5980,7 +6018,7 @@ int wmain() {
         // 通知スレッド起動
         notifyThread = std::thread(notifyThreadFunc);
 
-        // 通知抑制リストを復元（過去分のエントリは自動プルーニング）
+        // 手動の通知抑制を復元（過去分のエントリは自動プルーニング）
         loadMutedEvents(exeDir);
 
         // 描画用フォントを初期化（以降、一覧ポップアップの描画と更新通知項目のオーナードローで使用する）
