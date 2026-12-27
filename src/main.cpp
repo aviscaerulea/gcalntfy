@@ -3253,10 +3253,12 @@ static void showAuthRequiredToast() {
 // ポーリングループから呼び出される。認証フロー実行中は何もしない。
 // g_authRequired が false→true へ遷移したタイミング、または前回 Toast から
 // AUTH_TOAST_COOLDOWN_MS 以上経過した場合のみ Toast を表示する。
+// 遷移したときは、認証を促すツールチップへの更新も UI スレッドに依頼する。
 static void notifyAuthRequired() {
     if (g_authInProgress.load()) return;
 
     bool wasFalse = !g_authRequired.exchange(true);
+    if (wasFalse && g_hWnd) PostMessage(g_hWnd, WM_UPDATE_TOOLTIP, 0, 0);
     ULONGLONG now = GetTickCount64();
     bool cooldownPassed = (now - g_lastAuthToastTime.load() >= AUTH_TOAST_COOLDOWN_MS);
 
