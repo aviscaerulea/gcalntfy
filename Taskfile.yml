@@ -48,11 +48,12 @@ tasks:
       - task: copy-assets
 
   test:
-    desc: 単体テストをビルドして実行
+    desc: 単体テストと画面テストをビルドして実行（task test -- <場面> で画面テストの場面を絞る）
     cmds:
       - mkdir -p out
       - pwsh -NonInteractive -File build.ps1 -Version {{.VERSION}} -Test
       - out/test/gcalntfy_test.exe
+      - out/test/gcalntfy_ui_test.exe {{.CLI_ARGS}}
 
   rebuild:
     desc: 実行中のバイナリの停止・クリーンビルド・再起動

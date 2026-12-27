@@ -2,25 +2,16 @@
  * gcalntfy 単体テスト
  *
  * src/main.cpp を丸ごと取り込み、static 関数を直接呼び出す。
- * 失敗した検査をファイル名と行番号つきで標準出力に表示する。
  *
  * 終了コード：
  *   0  - すべての検査に成功
  *   1  - 失敗した検査がある
  */
 #include "../src/main.cpp"
+#include "check.h"
 
 #include <filesystem>
 #include <fstream>
-
-static int g_checks = 0;
-static int g_fails  = 0;
-
-// 条件の検査
-#define CHECK(cond) do { \
-    ++g_checks; \
-    if (!(cond)) { ++g_fails; printf("FAIL %s:%d  %s\n", __FILE__, __LINE__, #cond); } \
-} while (0)
 
 // 検査ごとに空の状態で始まる作業ディレクトリ
 class TempDir {

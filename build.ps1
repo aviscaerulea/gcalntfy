@@ -69,12 +69,16 @@ if ($Test) {
         "#define OAUTH_CLIENT_ID L`"`"",
         "#define OAUTH_CLIENT_SECRET L`"`""
     ) | Set-Content -Path out\test\oauth.h -Encoding ascii
-    cl /nologo /utf-8 /std:c++20 /EHsc /Od /I out\test\ /I out\ /I "$vcpkgInclude" `
-        /Foout\test\ /Feout\test\gcalntfy_test.exe `
-        tests\test_main.cpp `
-        /link /SUBSYSTEM:CONSOLE /ENTRY:mainCRTStartup `
-        gdi32.lib "$vcpkgLib\ebur128.lib"
+    rc /nologo /c65001 /I out\ /fo out\test\resource.res src\resource.rc
     if ($LASTEXITCODE) { exit 1 }
+    foreach ($source in @{ In = 'test_main'; Out = 'gcalntfy_test' }, @{ In = 'ui_test'; Out = 'gcalntfy_ui_test' }) {
+        cl /nologo /utf-8 /std:c++20 /EHsc /Od /I out\test\ /I out\ /I "$vcpkgInclude" `
+            /Foout\test\ "/Feout\test\$($source.Out).exe" `
+            "tests\$($source.In).cpp" out\test\resource.res `
+            /link /SUBSYSTEM:CONSOLE /ENTRY:mainCRTStartup `
+            gdi32.lib "$vcpkgLib\ebur128.lib"
+        if ($LASTEXITCODE) { exit 1 }
+    }
     exit 0
 }
 

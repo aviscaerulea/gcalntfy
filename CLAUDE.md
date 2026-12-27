@@ -9,7 +9,6 @@
 
 ```shell
 task build    # ビルド（out/gcalntfy.exe）。起動中の gcalntfy を強制終了する
-task test     # 単体テストのビルドと実行（tests/）。.env は要らず、起動中の gcalntfy も止めない
 task release  # リリースビルド + zip 作成。起動中の gcalntfy を強制終了する
 ```
 
@@ -19,6 +18,26 @@ task release  # リリースビルド + zip 作成。起動中の gcalntfy を�
 GOOGLE_CLIENT_ID=xxxxxxxxxxxx.apps.googleusercontent.com
 GOOGLE_CLIENT_SECRET=GOCSPX-xxxxxxxx
 ```
+
+## テスト方法
+
+`task test` は単体テストと画面テストをビルドして実行する。`.env` は要らず、起動中の gcalntfy も止めない。
+
+画面テスト（`tests/ui_test.cpp`）は、`src/main.cpp` を丸ごと取り込んで実際に動かし、トレイの操作、一覧、メニュー、Toast を人手なしで検査する。
+
+```shell
+task test                       # 単体テストと、画面テストのすべての場面（約 30 秒）
+task test -- list menu          # 単体テストと、指定した場面だけ（名前は tests/ui_test.cpp の SCENARIOS）
+```
+
+- 一覧、メニュー、トレイアイコンの画像、設定、ログは `out/test/ui/<場面>/` に残る
+- 画面の見た目を変えたときは、`task test` の後に該当する場面の PNG を Read で開き、見た目を確かめる
+- 画面の振る舞いを変えたときは、該当する場面の期待値を直すか、場面を足す
+- `src/main.cpp` が Windows の API を新しく呼ぶときは、ユーザーの環境に触れる API なら `tests/ui_fakes.h` に偽物を足す
+  - 時刻、通信、レジストリ、Job とミューテックス、トレイ、Toast、音声、ブラウザの起動は偽物へ差し替えてある
+  - ウィンドウとメニューは本物を、ユーザーから見えない専用のデスクトップに出す
+- 次の点は画面テストの対象外なので、変更したときはユーザーに実機での確認を依頼し、結果を得るまで未確認として報告する
+  - 実際の通知領域と Toast の見た目、通知音、ほかのアプリのミュート、Google との通信、拡大率の異なる画面
 
 ## 実装上の注意点
 
