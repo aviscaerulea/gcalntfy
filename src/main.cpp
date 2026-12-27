@@ -149,6 +149,7 @@ static constexpr DWORD JOB_NAME_RELEASE_WAIT_MS = 5000;
 static constexpr DWORD JOB_NAME_RELEASE_POLL_MS = 50;
 
 static constexpr DWORD INSTANCE_GATE_WAIT_MS = 30000;
+static constexpr DWORD SESSION_END_GATE_WAIT_MS = 3000;
 
 // トレイアイコン用メッセージ ID
 static constexpr UINT WM_TRAYICON        = WM_USER + 1;
@@ -2957,7 +2958,8 @@ static DWORD WINAPI soundThread(LPVOID param) {
         std::optional<InstanceGate> gate;
         if (!ctx->cfg.duckTargets.empty()) gate.emplace(INFINITE);
 
-        auto muted = duckAudioSessions(ctx->cfg.duckTargets);
+        std::vector<winrt::com_ptr<ISimpleAudioVolume>> muted;
+        if (!g_shutdownRequested) muted = duckAudioSessions(ctx->cfg.duckTargets);
         playWavToWasapi(ctx->cfg, ctx->samples, ctx->fmt);
         if (!muted.empty()) {
             unduckAudioSessions(muted);
@@ -4891,6 +4893,18 @@ static LRESULT trayWndProcImpl(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam
             return drawVersionMenuItem(dis) ? TRUE : DefWindowProcW(hWnd, msg, wParam, lParam);
     }
     if (msg == WM_DESTROY) {
+        PostQuitMessage(0);
+        return 0;
+    }
+    if (msg == WM_ENDSESSION && wParam) {
+        writeLog("session ending");
+        {
+            std::lock_guard<std::mutex> lk(g_mtx);
+            g_shutdownRequested = true;
+        }
+        g_cv.notify_one();
+        InstanceGate gate(SESSION_END_GATE_WAIT_MS);
+        if (!gate.held()) writeLog("warning: failed to wait for unmute on session end");
         PostQuitMessage(0);
         return 0;
     }
